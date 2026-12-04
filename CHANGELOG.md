@@ -1,5 +1,50 @@
 # Changelog
 
+## [0.5.0] - 2026-12-04
+
+Requires macOS 27 or later.
+
+### Added
+
+- Dolby TrueHD audio, the lossless track on UHD and Blu-ray remuxes, now
+  plays, up to 7.1. TrueHD Atmos plays its lossless 7.1 bed. The decoder is
+  written from scratch and bit-exact: it checks its own output against the
+  check words in the stream. Files that used to fall back to their lossy
+  AC-3 track now open on the TrueHD track.
+
+### Changed
+
+- Seeking is several times faster. On a 4K Blu-ray remux the picture now
+  changes 25–80 ms after a seek instead of about 250 ms:
+  - the target frame is shown as soon as it is decoded, without waiting for
+    audio to restart, and audio teardown no longer delays the video restart;
+  - frames before the target that no other frame depends on are skipped
+    instead of decoded;
+  - frames leave the reorder buffer as early as the stream allows (read from
+    the HEVC parameter sets; AV1 needs no reordering) instead of after a
+    fixed eight frames. This also shows the first frame of a file sooner.
+- The picture follows along while scrubbing or holding an arrow key, with no
+  bursts of audio from positions being passed through.
+- Audio, the MP4 reader and the AVPlayer path use the macOS 27 AVFoundation
+  interfaces: samples are handed to the audio renderer with its async
+  receiver, which replaces the polling pump and its watchdog timer.
+- TrueHD decoding costs under 1% of one core (133× realtime for 7.1).
+
+### Fixed
+
+- The message shown when the default audio track can't be decoded named the
+  fallback track as "/2: …" in files with several audio tracks.
+
+### Verification
+
+- Added `truehd_verify.sh`: decoded PCM must be bit-identical to the ffmpeg
+  reference for mono, stereo and 5.1 at 44.1 to 192 kHz with every lossless
+  check passing, and corrupted streams must be rejected without crashing. It
+  also checks a real file's TrueHD track (`./truehd_verify.sh movie.mkv`).
+- Added `seek_verify.sh`: after a seek, the frames shown must be
+  pixel-identical to a full decode and in presentation order, on H.264, HEVC
+  and AV1 clips with deep B-pyramids, temporal layers and 16 B-frames.
+
 ## [0.3.4] - 2026-11-18
 
 ### Added

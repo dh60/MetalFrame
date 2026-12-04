@@ -222,6 +222,104 @@ private func withNALPointers(_ nalus: [[UInt8]],
     return recurse(0, &acc)
 }
 
+// MARK: - Stream structure (what makes seeks fast)
+
+// How the decode loop may shortcut a seek: how many frames must be held back
+// to emit in presentation order, and how to spot frames nothing references.
+struct StreamStructure {
+    var reorderDepth = 8            // H.264 buries it in the VUI: a ceiling that covers real streams
+    var nalLengthSize = 0           // 0 = no NAL framing (AV1)
+    var isHEVC = false
+    var topTemporalLayer = 0
+
+    init(track: MKVTrack) {
+        let p = [UInt8](track.codecPrivate ?? Data())
+        switch track.codecID {
+        case "V_AV1":
+            reorderDepth = 0        // temporal units arrive in presentation order
+        case "V_MPEG4/ISO/AVC" where p.count > 4:
+            nalLengthSize = Int(p[4] & 3) + 1
+        case "V_MPEGH/ISO/HEVC" where p.count > 23:
+            isHEVC = true
+            nalLengthSize = Int(p[21] & 3) + 1
+            if let sps = Self.hevcSPS(hvcC: p), let (reorder, layers) = Self.parse(hevcSPS: sps) {
+                reorderDepth = reorder
+                topTemporalLayer = layers
+            } else {
+                nalLengthSize = 0   // unknown layering: never skip a frame
+            }
+        default:
+            break
+        }
+    }
+
+    private static func hevcSPS(hvcC p: [UInt8]) -> [UInt8]? {
+        var off = 23
+        for _ in 0..<Int(p[22]) {
+            guard off + 3 <= p.count else { return nil }
+            let type = Int(p[off] & 0x3F), count = Int(p[off + 1]) << 8 | Int(p[off + 2])
+            off += 3
+            for _ in 0..<count {
+                guard off + 2 <= p.count else { return nil }
+                let length = Int(p[off]) << 8 | Int(p[off + 1])
+                off += 2
+                guard off + length <= p.count else { return nil }
+                if type == 33, length > 2 { return deEscapeRBSP(p[(off + 2)..<(off + length)]) }
+                off += length
+            }
+        }
+        return nil
+    }
+
+    // sps_max_num_reorder_pics of the highest sub-layer, and that layer's id.
+    private static func parse(hevcSPS rbsp: [UInt8]) -> (reorder: Int, layers: Int)? {
+        var r = RBSPBitReader(rbsp)
+        // vps id, max_sub_layers_minus1, nesting flag, general profile/tier/level
+        guard r.skip(4), let layers = r.read(3).map(Int.init), r.skip(1 + 96) else { return nil }
+        var subLayerBits = 0
+        for _ in 0..<layers {
+            guard let profile = r.read(1), let level = r.read(1) else { return nil }
+            subLayerBits += Int(profile) * 88 + Int(level) * 8
+        }
+        guard r.skip((layers > 0 ? 2 * (8 - layers) : 0) + subLayerBits),
+              r.readUE() != nil, let chroma = r.readUE(), r.skip(chroma == 3 ? 1 : 0),
+              r.readUE() != nil, r.readUE() != nil, let cropped = r.read(1) else { return nil }
+        for _ in 0..<(cropped == 1 ? 4 : 0) { guard r.readUE() != nil else { return nil } }
+        // bit depths, POC bits, then (dpb size, reorder, latency) per signalled sub-layer
+        guard r.readUE() != nil, r.readUE() != nil, r.readUE() != nil, let perLayer = r.read(1) else { return nil }
+        var reorder: UInt32 = 0
+        for _ in (perLayer == 1 ? 0 : layers)...layers {
+            guard r.readUE() != nil, let n = r.readUE(), r.readUE() != nil else { return nil }
+            reorder = n
+        }
+        return reorder <= 16 ? (Int(reorder), layers) : nil
+    }
+
+    // True for a frame no other frame is predicted from: before a seek target
+    // it can be skipped without decoding.
+    func isDisposable(_ sample: Data) -> Bool {
+        guard nalLengthSize > 0 else { return false }
+        return sample.withUnsafeBytes { (b: UnsafeRawBufferPointer) in
+            var off = 0
+            while off + nalLengthSize + 2 <= b.count {
+                var length = 0
+                for i in 0..<nalLengthSize { length = length << 8 | Int(b[off + i]) }
+                off += nalLengthSize
+                if isHEVC {
+                    // First slice NAL: a sub-layer non-reference picture (even
+                    // type ≤ 8) on the top temporal layer.
+                    let type = Int(b[off] >> 1) & 0x3F
+                    if type < 32 { return type <= 8 && type % 2 == 0 && Int(b[off + 1] & 7) - 1 == topTemporalLayer }
+                } else if (1...5).contains(b[off] & 0x1F) {
+                    return b[off] & 0x60 == 0   // nal_ref_idc 0
+                }
+                off += length
+            }
+            return false
+        }
+    }
+}
+
 // MARK: - HDR static metadata (content peak for the info overlay)
 
 // MaxCLL/MaxFALL and the mastering display peak, wherever they were found:
@@ -311,6 +409,9 @@ final class FrameQueue {
     // arrives late (reorder window too shallow for the stream) is discarded
     // rather than shown as a backwards step.
     private var lastTakenPtsNs = Int64.min
+    // PTS of the earliest frame queued since the last flush; stays set after
+    // that frame is taken.
+    private var firstPtsNsValue: Int64?
 
     init(capacity: Int = 6) {
         self.capacity = capacity
@@ -330,7 +431,20 @@ final class FrameQueue {
         // the producer emits slightly out of order.
         let at = frames.lastIndex(where: { $0.ptsNs <= frame.ptsNs }).map { $0 + 1 } ?? 0
         frames.insert(frame, at: at)
+        firstPtsNsValue = min(firstPtsNsValue ?? frame.ptsNs, frame.ptsNs)
         return true
+    }
+
+    // The earliest queued frame, whatever the clock says: after a seek the
+    // picture changes the moment its target frame is decoded.
+    func takeFirst() -> DecodedFrame? {
+        condition.lock()
+        defer { condition.unlock() }
+        guard !frames.isEmpty else { return nil }
+        let frame = frames.removeFirst()
+        lastTakenPtsNs = frame.ptsNs
+        condition.broadcast()
+        return frame
     }
 
     // Newest frame with pts ≤ time; older frames are discarded. Nil when no
@@ -359,7 +473,7 @@ final class FrameQueue {
     var firstPtsNs: Int64? {
         condition.lock()
         defer { condition.unlock() }
-        return frames.first?.ptsNs
+        return firstPtsNsValue
     }
 
     // Flush mode rejects producers instead of blocking them, so a seek can
@@ -369,6 +483,7 @@ final class FrameQueue {
         flushing = true
         frames.removeAll()
         lastTakenPtsNs = Int64.min
+        firstPtsNsValue = nil
         condition.broadcast()
         condition.unlock()
     }
@@ -390,10 +505,10 @@ final class VideoDecodePipeline {
 
     private var session: VTDecompressionSession?
     // Decode-order → presentation-order reorder buffer: min-heap by PTS, popped
-    // once deeper than the reorder window.
+    // once deeper than the stream's reorder window.
     private let reorderLock = NSLock()
     private var reorderHeap: [DecodedFrame] = []
-    private let reorderDepth = 8
+    let structure: StreamStructure
     // Seek support: decoded frames before this PTS are reference-only — drop
     // them instead of queueing (frame-accurate seek).
     private var dropBeforeNsValue: Int64 = Int64.min
@@ -418,8 +533,13 @@ final class VideoDecodePipeline {
     private var scanSceneLight = true
     private static let sceneLightGiveUpAfter = 600
 
-    init(track: MKVTrack) throws {
+    // fullReorderWindow: hold frames back as long as any stream could need
+    // (the reference the seek regression test compares against).
+    init(track: MKVTrack, fullReorderWindow: Bool = false) throws {
         self.track = track
+        var structure = StreamStructure(track: track)
+        if fullReorderWindow { structure.reorderDepth = 16 }
+        self.structure = structure
         formatDescription = try makeVideoFormatDescription(track: track)
         if let ext = CMFormatDescriptionGetExtensions(formatDescription) as? [CFString: Any] {
             if let d = ext[kCMFormatDescriptionExtension_ContentLightLevelInfo] as? Data,
@@ -519,6 +639,9 @@ final class VideoDecodePipeline {
             }
         }
         let duration = packet.durationNs ?? track.defaultDurationNs.flatMap { Int64(exactly: $0) }
+        // Seeking: a frame before the target that nothing references needs
+        // no decoding at all.
+        if packet.ptsNs + max(duration ?? 0, 1) <= dropBeforeNs, structure.isDisposable(packet.data) { return }
         guard let sampleBuffer = try? makeCompressedSampleBuffer(
             data: packet.data, format: formatDescription,
             ptsNs: packet.ptsNs, durationNs: duration) else { return }
@@ -548,7 +671,7 @@ final class VideoDecodePipeline {
         var emit: [DecodedFrame] = []
         reorderLock.lock()
         heapPush(frame)
-        while reorderHeap.count > reorderDepth {
+        while reorderHeap.count > structure.reorderDepth {
             emit.append(heapPop())
         }
         let dropBefore = dropBeforeNsValue

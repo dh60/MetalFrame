@@ -13,7 +13,7 @@ concurrency:
 
 jobs:
   release:
-    runs-on: macos-26
+    runs-on: xcode-27   # macOS 27 + Xcode 27: the app uses the macOS 27 SDK
     if: "!contains(github.event.head_commit.message, '[skip release]')"
     steps:
       - uses: actions/checkout@v7
@@ -22,11 +22,17 @@ jobs:
 
       - name: Compute next version
         id: version
+        env:
+          SUBJECT: ${{ github.event.head_commit.message }}
         run: |
           # Only exact vMAJOR.MINOR.PATCH tags count; a pre-release or
           # four-part tag would otherwise feed garbage into the arithmetic.
           latest=$(git tag --list 'v[0-9]*' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -1 || true)
-          if [ -z "$latest" ]; then
+          # A "Release vX.Y.Z: …" commit names its own version; any other
+          # push bumps the patch of the latest tag.
+          if [[ "$SUBJECT" =~ ^Release\ v([0-9]+\.[0-9]+\.[0-9]+) ]]; then
+            version="${BASH_REMATCH[1]}"
+          elif [ -z "$latest" ]; then
             version="0.2.0"
           else
             IFS=. read -r major minor patch <<< "${latest#v}"

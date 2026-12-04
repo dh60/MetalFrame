@@ -147,10 +147,14 @@ final class PlaybackEngine {
     // keeps pulling against the STALE timebase (e.g. ~EOF time) and eats the
     // new run's first frames before the clock snaps back to the seek target.
     private var restarting = false
-    // Seek requests are stamped so a burst (key repeat on the arrow keys)
-    // collapses to the newest: stale restarts are skipped instead of each
-    // paying a thread teardown + priming round.
-    private var seekGeneration = 0
+    // Seek requests not yet started. A burst (scrubbing, key repeat on the
+    // arrow keys) collapses to the newest: superseded restarts are skipped
+    // instead of each paying a thread teardown + priming round.
+    private var seeksPending = 0
+    // Set when a run starts: its first decoded frame goes to the renderer at
+    // once, without waiting for audio to prime and the clock to reach it —
+    // seeks show their picture early, and a scrub updates as it goes.
+    private var awaitingFirstFrame = false
     // After a seek, audio packets ending before this are not fed: the seek
     // cluster can start several seconds before the target, and flooding the
     // renderer with pre-target audio stalls priming (it stops accepting
@@ -261,13 +265,13 @@ final class PlaybackEngine {
         let upper = durationSeconds > 0 ? durationSeconds : Double.infinity
         let clamped = max(0, min(target.isFinite ? target : 0, upper))
         let clampedNs = Int64(min(clamped, 9e9) * 1e9)
-        let generation = stateLock.withLock { () -> Int in
-            seekGeneration += 1
-            return seekGeneration
-        }
+        stateLock.withLock { seeksPending += 1 }
         controlQueue.async { [self] in
-            let stale = stateLock.withLock { seekGeneration != generation }
-            if !stale {
+            let newest = stateLock.withLock { () -> Bool in
+                seeksPending -= 1
+                return seeksPending == 0
+            }
+            if newest {
                 restart(atNs: clampedNs, reconfigureAudio: nil)
             }
             if let completion {
@@ -294,23 +298,22 @@ final class PlaybackEngine {
 
     func audioTrackLabel(index: Int) -> String {
         guard index >= 0, index < audioTracks.count else { return "Audio: None" }
+        let prefix = audioTracks.count > 1 ? "Audio \(index + 1)/\(audioTracks.count): " : "Audio: "
+        return prefix + audioTrackDescription(index)
+    }
+
+    private func audioTrackDescription(_ index: Int) -> String {
         let t = audioTracks[index]
-        var label = "Audio: \(t.language) \(audioCodecLabel(t.codecID)) \(t.channels)ch"
-        if !isDecodableAudioCodec(t.codecID) {
-            label += " — not decodable yet (silent)"
-        }
-        if audioTracks.count > 1 {
-            label = "Audio \(index + 1)/\(audioTracks.count): " + label.dropFirst("Audio: ".count)
-        }
-        return label
+        return "\(t.language) \(audioCodecLabel(t.codecID)) \(t.channels)ch"
+            + (isDecodableAudioCodec(t.codecID) ? "" : " — not decodable yet (silent)")
     }
 
     func shutdown() {
         stateLock.withLock { shutdownRequested = true }
         controlQueue.sync { [self] in
             synchronizer.rate = 0
+            audioPipeline.shutdown()    // also releases a demux thread blocked on the audio FIFO
             stopRun()
-            audioPipeline.shutdown()
             videoPipeline.invalidate()
         }
     }
@@ -340,7 +343,13 @@ final class PlaybackEngine {
     // Newest decoded frame due at or before the given media time. Nil means
     // keep showing the previous frame.
     func pullFrame(atMediaTimeNs t: Int64) -> DecodedFrame? {
-        if stateLock.withLock({ restarting }) { return nil }
+        let (hold, first) = stateLock.withLock { (restarting || seeksPending > 0, awaitingFirstFrame) }
+        if first {
+            guard let frame = videoPipeline.frameQueue.takeFirst() else { return nil }
+            stateLock.withLock { awaitingFirstFrame = false }
+            return frame
+        }
+        if hold { return nil }
         let frame = videoPipeline.frameQueue.take(atOrBefore: t)
         checkForEnd(mediaTimeNs: t)
         return frame
@@ -369,7 +378,7 @@ final class PlaybackEngine {
             if let fallback = audioTracks.firstIndex(where: { isDecodableAudioCodec($0.codecID) }) {
                 chosen = fallback
                 let skipped = audioCodecLabel(audioTracks[preferredIndex].codecID)
-                note = "Audio: \(skipped) not decodable yet — using \(audioTrackLabel(index: fallback).dropFirst("Audio: ".count))"
+                note = "Audio: \(skipped) not decodable yet — using \(audioTrackDescription(fallback))"
             } else {
                 let codec = audioCodecLabel(audioTracks[preferredIndex].codecID)
                 note = "Audio: \(codec) decoder coming in a later phase — playing silent"
@@ -409,13 +418,13 @@ final class PlaybackEngine {
         let proceed = stateLock.withLock { () -> Bool in
             guard !shutdownRequested else { return false }
             restarting = true
+            awaitingFirstFrame = false
             return true
         }
         guard proceed else { return }
-        synchronizer.rate = 0
+        audioPipeline.flush()   // background: stops the clock; releases a demux thread blocked on the audio FIFO
         stopRun()
         videoPipeline.flush()
-        audioPipeline.flush()
         if let index = reconfigureAudio {
             applyAudioSelection(index: index)
             if index >= 0, index < audioTracks.count,
@@ -433,8 +442,10 @@ final class PlaybackEngine {
             guard idx >= 0, idx < audioTracks.count else { return 0 }
             let track = audioTracks[idx]
             // DTS core prediction and synthesis history need warming after
-            // reset even when the container does not declare SeekPreRoll.
-            let decoderPreRoll: Int64 = track.codecID == "A_DTS" ? 100_000_000 : 0
+            // reset even when the container does not declare SeekPreRoll;
+            // TrueHD can only start at a major sync (at most 128 access
+            // units, 107 ms, apart).
+            let decoderPreRoll: Int64 = isOwnDecodedAudioCodec(track.codecID) ? 110_000_000 : 0
             return max(Int64(clamping: track.seekPreRollNs), decoderPreRoll)
         }
         // desiredPlaying is deliberately NOT restored from a snapshot here: a
@@ -456,7 +467,6 @@ final class PlaybackEngine {
         run.stopped = true
         videoQueue.close()
         videoPipeline.frameQueue.beginFlush()   // release producers blocked on a full queue
-        audioPipeline.flush()                    // release demux thread blocked on the audio FIFO
         run.group.wait()
         currentRun = nil
     }
@@ -467,6 +477,7 @@ final class PlaybackEngine {
         videoQueue.reset()
         audioPipeline.reopen()
         videoPipeline.frameQueue.endFlush()
+        stateLock.withLock { awaitingFirstFrame = true }
         // Frame-accurate seek: decode from the keyframe, surface only frames
         // that still cover the target.
         videoPipeline.dropBeforeNs = initialStart ? Int64.min : startNs
@@ -495,7 +506,7 @@ final class PlaybackEngine {
             // shutdown() is waiting on this queue: stop priming immediately
             // (restarting stays set — the engine is being discarded).
             if run.stopped || stateLock.withLock({ shutdownRequested }) { return }
-            let videoReady = !videoPipeline.frameQueue.isEmpty
+            let videoReady = videoPipeline.frameQueue.firstPtsNs != nil
             // A renderer that has errored never accepts data again; don't burn
             // the full deadline on every seek waiting for it.
             let audioError = audioPipeline.rendererError
@@ -512,7 +523,10 @@ final class PlaybackEngine {
             if (videoReady || videoDone) && audioReady { break }
             usleep(10_000)
         }
-        let playing = stateLock.withLock { desiredPlaying }
+        audioPipeline.waitForFlush()   // the flush's clock stop must not land after the start below
+        // With another seek already queued, land paused: no blip of audio
+        // from a position that is about to be left.
+        let playing = stateLock.withLock { desiredPlaying && seeksPending == 0 }
         // A cue can land where no keyframe reaches back to the target (mid-GOP
         // landing): the first displayable frame is then later than requested,
         // and starting the clock at the target would play audio over a frozen

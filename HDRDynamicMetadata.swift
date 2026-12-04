@@ -64,7 +64,7 @@ func pqDecodeToNits(_ e: Double) -> Double {
 
 // MSB-first bit reader over a de-escaped RBSP. All reads are bounds-checked;
 // running off the end returns nil so malformed data can't wedge the parse.
-private struct BitReader {
+struct RBSPBitReader {
     let bytes: [UInt8]
     var bitPos = 0
 
@@ -141,7 +141,7 @@ func parseHDR10PlusSEI(t35 payload: [UInt8]) -> SceneLightInfo? {
           payload[3] == 0x00, payload[4] == 0x01,
           payload[5] == 0x04 else { return nil }
 
-    var r = BitReader(Array(payload[6...]))
+    var r = RBSPBitReader(Array(payload[6...]))
     guard r.skip(8) else { return nil }                      // application_version
     guard let numWindows = r.read(2), (1...3).contains(numWindows) else { return nil }
     // Elliptical processing windows beyond the first: 153 bits of geometry each.
@@ -184,7 +184,7 @@ func parseHDR10PlusSEI(t35 payload: [UInt8]) -> SceneLightInfo? {
 // and returns the Level 1 scene statistics.
 func parseDolbyVisionRPU(rpu: [UInt8]) -> SceneLightInfo? {
     guard rpu.count > 8, rpu[0] == 0x19 else { return nil }
-    var r = BitReader(Array(rpu[1...]))
+    var r = RBSPBitReader(Array(rpu[1...]))
 
     // --- rpu_data_header ---
     guard let rpuType = r.read(6), rpuType == 2,

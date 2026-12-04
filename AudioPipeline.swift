@@ -6,6 +6,8 @@ import AudioToolbox
 // Audio half of the playback engine, and the playback clock. One
 // AVSampleBufferAudioRenderer attached to an AVSampleBufferRenderSynchronizer:
 // the audio device disciplines the timebase, video is pulled against it.
+// Samples go in through the renderer's receiver (macOS 27): enqueue suspends
+// until the renderer wants more, which is all the flow control there is.
 // Compressed packets pass straight through — AC3/E-AC-3 (JOC Atmos rides the
 // same ID), AAC, FLAC, and Opus all decode in the OS renderer (cookie shapes
 // verified by spike: AAC = ESDS-wrapped AudioSpecificConfig, FLAC = bare
@@ -22,10 +24,15 @@ func isPassthroughAudioCodec(_ codecID: String) -> Bool {
     }
 }
 
-// Everything we can play: OS-decoded passthrough plus our own decoders.
-// DTS (incl. the core of DTS-HD) decodes via DTSDecoder into PCM.
+// Codecs macOS can't decode, handled by our own decoders into PCM: DTS (incl.
+// the core of DTS-HD) and Dolby TrueHD (incl. the 7.1 bed of TrueHD Atmos).
+func isOwnDecodedAudioCodec(_ codecID: String) -> Bool {
+    codecID == "A_DTS" || codecID == "A_TRUEHD"
+}
+
+// Everything we can play.
 func isDecodableAudioCodec(_ codecID: String) -> Bool {
-    isPassthroughAudioCodec(codecID) || codecID == "A_DTS"
+    isPassthroughAudioCodec(codecID) || isOwnDecodedAudioCodec(codecID)
 }
 
 // Human label for the status overlay, including codecs we know but can't
@@ -245,7 +252,7 @@ func splitDolbySyncframes(codecID: String, data: Data) -> [Data] {
 // PCM time advances by whole samples, not by rounded container timestamps.
 // Re-anchor only for a real discontinuity (or a rate change), preserving gaps
 // from missing packets while removing Matroska's millisecond rounding jitter.
-struct DTSPCMTimeline {
+struct PCMTimeline {
     private var nextPTS = CMTime.invalid
 
     mutating func reset() { nextPTS = .invalid }
@@ -265,10 +272,19 @@ struct DTSPCMTimeline {
     }
 }
 
-final class AudioPipeline {
+// The receiver and the decoders are confined to this actor.
+@globalActor actor AudioFeed {
+    static let shared = AudioFeed()
+}
+
+final class AudioPipeline: @unchecked Sendable {
     let synchronizer = AVSampleBufferRenderSynchronizer()
     private let renderer = AVSampleBufferAudioRenderer()
-    private let pumpQueue = DispatchQueue(label: "metalframe.audio.pump")
+    private let receiver: AVSampleBufferAudioRenderer.Receiver
+    // Work on the receiver is a chain of tasks, each starting when the one
+    // before it has ended: feed loop → flush → next run's feed loop → …
+    private var tail: Task<Void, Never>?
+    private var wake: AsyncStream<Void>.Continuation?
 
     private let lock = NSCondition()
     private var fifo: [(packet: MKVPacket, startingLoop: Bool)] = []
@@ -278,33 +294,31 @@ final class AudioPipeline {
 
     private var format: CMAudioFormatDescription?
     private var track: MKVTrack?
-    // DTS: our own decoder feeds PCM buffers; the format description is built
-    // from the first decoded frame (rate/layout come from the bitstream).
+    // DTS / TrueHD: our own decoders feed PCM buffers; the format description
+    // is built from the decoded audio (rate/layout come from the bitstream).
     private var dtsDecoder: DTSDecoder?
-    private var dtsFormatKey: UInt64 = 0
-    private var dtsTimeline = DTSPCMTimeline()
+    private var trueHDDecoder: TrueHDDecoder?
+    private var pcmFormatKey: [UInt32] = []
+    private var pcmTimeline = PCMTimeline()
     // Trim bookkeeping: the first buffer after a configure/flush gets
     // TrimDurationAtStart for codec delay (Opus pre-skip) and seek alignment.
     private var pendingStartTrimNs: Int64 = 0
     private var firstBufferPending = true
     private var lastEnqueuedEndNsValue: Int64 = Int64.min
+    private var flushesPending = 0
+    private var failure: Error?
     var lastEnqueuedEndNs: Int64 {
-        lock.lock()
-        defer { lock.unlock() }
-        return lastEnqueuedEndNsValue
+        lock.withLock { flushesPending > 0 ? Int64.min : lastEnqueuedEndNsValue }
     }
-    var rendererError: Error? { renderer.error }
+    var rendererError: Error? { lock.withLock { failure } }
     var volume: Float {
         get { renderer.volume }
         set { renderer.volume = max(0, min(1, newValue)) }
     }
-    // Fired (on the pump queue) when the OS flushed the renderer on its own —
-    // an output-device change — and everything queued is gone. The engine
-    // re-primes from the current time.
+    // Fired when the OS flushed the renderer on its own — an output-device
+    // change — and everything queued is gone. The engine re-primes from the
+    // current time.
     var onAutomaticFlush: (() -> Void)?
-    private var autoFlushObserver: NSObjectProtocol?
-
-    private var repumpScheduled = false
 
     init() {
         renderer.allowedAudioSpatializationFormats = .monoStereoAndMultichannel
@@ -314,32 +328,31 @@ final class AudioPipeline {
         // A/V start alignment is handled by the engine's prime step instead,
         // and an audio underrun degrades to silence, not a stopped clock.
         synchronizer.delaysRateChangeUntilHasSufficientMediaData = false
-        synchronizer.addRenderer(renderer)
-        renderer.requestMediaDataWhenReady(on: pumpQueue) { [weak self] in
-            self?.pump()
-        }
-        autoFlushObserver = NotificationCenter.default.addObserver(
-            forName: .AVSampleBufferAudioRendererWasFlushedAutomatically,
-            object: renderer, queue: nil
-        ) { [weak self] _ in
-            self?.onAutomaticFlush?()
-        }
+        receiver = synchronizer.sampleBufferReceiver(adding: renderer)
     }
 
-    deinit {
-        if let autoFlushObserver { NotificationCenter.default.removeObserver(autoFlushObserver) }
+    // Appends work to the task chain, cancelling the link before it (a feed
+    // loop suspended on a full renderer ends at once). Callers hold the lock.
+    private func chain(_ work: @escaping @AudioFeed () async -> Void) {
+        let previous = tail
+        previous?.cancel()
+        tail = Task { @AudioFeed in
+            await previous?.value
+            await work()
+        }
     }
 
     // Select the track this pipeline feeds.
     func configure(track: MKVTrack) throws {
-        let isDTS = track.codecID == "A_DTS"
-        let format = isDTS ? nil : try makeAudioFormatDescription(track: track)
+        let format = isOwnDecodedAudioCodec(track.codecID) ? nil : try makeAudioFormatDescription(track: track)
+        waitForFlush()   // no feed loop is running past this point
         lock.lock()
         self.track = track
         self.format = format
-        self.dtsDecoder = isDTS ? DTSDecoder() : nil
-        self.dtsFormatKey = 0
-        self.dtsTimeline.reset()
+        self.dtsDecoder = track.codecID == "A_DTS" ? DTSDecoder() : nil
+        self.trueHDDecoder = track.codecID == "A_TRUEHD" ? TrueHDDecoder() : nil
+        self.pcmFormatKey = []
+        self.pcmTimeline.reset()
         fifo.removeAll()
         eof = false
         firstBufferPending = true
@@ -354,54 +367,71 @@ final class AudioPipeline {
         while fifo.count >= Self.fifoCapacity && !closed {
             lock.wait()
         }
-        if closed {
-            lock.unlock()
-            return
+        if !closed {
+            fifo.append((packet, startingLoop))
+            wake?.yield()
         }
-        fifo.append((packet, startingLoop))
         lock.unlock()
-        pumpQueue.async { [weak self] in self?.pump() }
     }
 
     func markEOF() {
         lock.lock()
         eof = true
+        wake?.yield()
         lock.unlock()
     }
 
     var isEOFDrained: Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        return eof && fifo.isEmpty
+        lock.withLock { eof && fifo.isEmpty }
     }
 
-    // Seek: drop everything buffered on both sides, and leave the FIFO closed
-    // so a feeder woken mid-flush can't sneak a stale packet in — reopen()
-    // re-arms it once the old demux thread is provably gone. No start trim
-    // afterwards: codec delay applies to the start of the stream only, and
-    // seek alignment is handled by the renderer clipping to the synchronizer's
-    // timebase (we deliberately feed from the seek cluster's start so lossy
-    // decoders re-converge before the target — that's the seek pre-roll).
+    // Seek: stop the clock and drop everything buffered on both sides. The
+    // FIFO closes at once, so a feeder woken mid-flush can't sneak a stale
+    // packet in — reopen() re-arms it once the old demux thread is provably
+    // gone. Pausing and flushing the OS renderer is slow (~80 ms), so it runs
+    // in the background while the caller restarts video: the next run's feed
+    // loop is chained behind it. No start trim afterwards: codec delay
+    // applies to the start of the stream only, and seek alignment is handled
+    // by the renderer clipping to the synchronizer's timebase (we deliberately
+    // feed from the seek cluster's start so lossy decoders re-converge before
+    // the target — that's the seek pre-roll).
     func flush() {
         lock.lock()
         closed = true
         fifo.removeAll()
+        flushesPending += 1
+        chain { [self] in
+            synchronizer.rate = 0
+            receiver.flush()
+            dtsDecoder?.reset()
+            trueHDDecoder?.reset()
+            pcmTimeline.reset()
+            lock.withLock {
+                firstBufferPending = false
+                lastEnqueuedEndNsValue = Int64.min
+                flushesPending -= 1
+                lock.broadcast()
+            }
+        }
         lock.broadcast()
-        lock.unlock()
-        pumpQueue.sync {}  // drain any in-flight pump before flushing the renderer
-        renderer.flush()
-        dtsDecoder?.reset()   // safe: pump drained above, and closed blocks new work
-        dtsTimeline.reset()
-        lock.lock()
-        firstBufferPending = false
-        lastEnqueuedEndNsValue = Int64.min
         lock.unlock()
     }
 
+    // Returns once every flush requested so far has been applied.
+    func waitForFlush() {
+        lock.lock()
+        while flushesPending > 0 { lock.wait() }
+        lock.unlock()
+    }
+
+    // Starts feeding the next run.
     func reopen() {
         lock.lock()
         closed = false
         eof = false
+        let (signals, wake) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        self.wake = wake
+        chain { [self] in await feed(signals) }
         lock.unlock()
     }
 
@@ -409,78 +439,136 @@ final class AudioPipeline {
         lock.lock()
         closed = true
         fifo.removeAll()
+        chain { [self] in receiver.flush() }
         lock.broadcast()
         lock.unlock()
-        renderer.stopRequestingMediaData()
-        renderer.flush()
     }
 
-    private func pump() {
-        defer { scheduleRepumpIfNeeded() }
-        while renderer.isReadyForMoreMediaData {
-            lock.lock()
-            guard !closed, !fifo.isEmpty, let track else {
-                lock.unlock()
-                return
-            }
-            let isDTS = track.codecID == "A_DTS"
-            let lockedFormat = format
-            if !isDTS, lockedFormat == nil {
-                lock.unlock()
-                return
-            }
+    // MARK: Feed loop (AudioFeed actor)
+
+    private struct Job {
+        let packet: MKVPacket
+        let startingLoop: Bool
+        let track: MKVTrack
+        let format: CMAudioFormatDescription?
+        let startTrimNs: Int64
+    }
+
+    // The next packet to feed, or nil when none is waiting — `ended` if
+    // none ever will be.
+    private func next() -> (job: Job?, ended: Bool) {
+        lock.withLock {
+            guard !closed, let track else { return (nil, false) }
+            guard !fifo.isEmpty else { return (nil, eof) }
             let entry = fifo.removeFirst()
-            let packet = entry.packet
             let isFirst = firstBufferPending || entry.startingLoop
             let startTrim = entry.startingLoop ? Int64(track.codecDelayNs) : pendingStartTrimNs
-            if firstBufferPending { firstBufferPending = false }
+            firstBufferPending = false
             lock.broadcast()
-            lock.unlock()
+            return (Job(packet: entry.packet, startingLoop: entry.startingLoop, track: track,
+                        format: format, startTrimNs: isFirst ? startTrim : 0), false)
+        }
+    }
 
-            // Reset codec history at the file boundary without flushing the
-            // renderer or disturbing the continuous PCM presentation clock.
-            if entry.startingLoop { dtsDecoder?.reset() }
-            if isDTS {
-                enqueueDTS(packet: packet, isFirst: isFirst, startTrimNs: startTrim)
-                continue
-            }
-            guard let format = lockedFormat else { continue }
-
-            // One MKV block can hold several Dolby syncframes; CoreAudio wants
-            // one per sample. Other codecs are one frame per block already.
-            let pieces: [Data]
-            if track.codecID == "A_AC3" || track.codecID == "A_EAC3" {
-                pieces = splitDolbySyncframes(codecID: track.codecID, data: packet.data)
-            } else {
-                pieces = [packet.data]
-            }
-            let pieceDurNs = packet.durationNs.map { $0 / Int64(pieces.count) }
-
-            for (i, piece) in pieces.enumerated() {
-                let ptsNs = packet.ptsNs + Int64(i) * (pieceDurNs ?? 0)
-                guard let sb = try? makeCompressedSampleBuffer(
-                    data: piece, format: format, ptsNs: ptsNs, durationNs: pieceDurNs) else { continue }
-                if isFirst, i == 0, startTrim > 0 {
-                    let trim = CMTime(value: startTrim, timescale: 1_000_000_000)
-                    CMSetAttachment(sb, key: kCMSampleBufferAttachmentKey_TrimDurationAtStart,
-                                    value: CMTimeCopyAsDictionary(trim, allocator: kCFAllocatorDefault),
-                                    attachmentMode: kCMAttachmentMode_ShouldPropagate)
+    // One run's feeding: woken per pushed packet, suspended inside the
+    // receiver while it is full, ended by cancellation (flush or shutdown).
+    @AudioFeed private func feed(_ signals: AsyncStream<Void>) async {
+        for await _ in signals {
+            while true {
+                let (job, ended) = next()
+                guard let job else {
+                    if ended { await watchAfterEnd() }
+                    break
                 }
-                if packet.discardPaddingNs > 0, i == pieces.count - 1 {
-                    let trim = CMTime(value: packet.discardPaddingNs, timescale: 1_000_000_000)
-                    CMSetAttachment(sb, key: kCMSampleBufferAttachmentKey_TrimDurationAtEnd,
-                                    value: CMTimeCopyAsDictionary(trim, allocator: kCFAllocatorDefault),
-                                    attachmentMode: kCMAttachmentMode_ShouldPropagate)
+                // Reset codec history at the file boundary without flushing the
+                // renderer or disturbing the continuous PCM presentation clock.
+                if job.startingLoop { dtsDecoder?.reset(); trueHDDecoder?.reset() }
+                let fed: Bool
+                if isOwnDecodedAudioCodec(job.track.codecID) {
+                    fed = await enqueueDecoded(packet: job.packet, startTrimNs: job.startTrimNs)
+                } else if let format = job.format {
+                    fed = await enqueueCompressed(packet: job.packet, track: job.track, format: format,
+                                                  startTrimNs: job.startTrimNs)
+                } else {
+                    fed = true
                 }
-                renderer.enqueue(sb)
-                lock.lock()
-                lastEnqueuedEndNsValue = max(lastEnqueuedEndNsValue, ptsNs + (pieceDurNs ?? 0))
-                lock.unlock()
+                guard fed else { return }
             }
         }
     }
 
-    // MARK: DTS decode path (pump queue only)
+    // Everything is enqueued: the tail still plays out, and an output-device
+    // change during it still needs the engine to re-prime.
+    @AudioFeed private func watchAfterEnd() async {
+        for await event in receiver.renderingEventsAfterFinishedEnqueuing {
+            switch event {
+            case .wasFlushedAutomatically: onAutomaticFlush?()
+            case .failed(let error): lock.withLock { failure = error }
+            default: break
+            }
+        }
+    }
+
+    // Hands one buffer to the renderer, suspending while it is full. False
+    // ends the feed loop: it was cancelled, or the renderer is unusable.
+    @AudioFeed private func send(_ sb: CMSampleBuffer, endNs: Int64) async -> Bool {
+        do {
+            switch try await receiver.enqueue(CMReadySampleBuffer(unsafeBuffer: sb)) {
+            case .enqueued:
+                break
+            case .enqueuedWithSuggestedFlush(let reasons):
+                for case .wasFlushedAutomatically in reasons { onAutomaticFlush?() }
+            case .cancelledDueToFlush:
+                // Ours when the task was cancelled; otherwise the OS flushed.
+                if !Task.isCancelled { onAutomaticFlush?() }
+                return false
+            case .cancelledDueToError(let error):
+                lock.withLock { failure = error }
+                return false
+            @unknown default:
+                break
+            }
+        } catch {
+            if !(error is CancellationError) { lock.withLock { failure = error } }
+            return false
+        }
+        lock.withLock { lastEnqueuedEndNsValue = max(lastEnqueuedEndNsValue, endNs) }
+        return true
+    }
+
+    private func attachTrim(_ sb: CMSampleBuffer, key: CFString, ns: Int64) {
+        guard ns > 0 else { return }
+        let trim = CMTime(value: ns, timescale: 1_000_000_000)
+        CMSetAttachment(sb, key: key, value: CMTimeCopyAsDictionary(trim, allocator: kCFAllocatorDefault),
+                        attachmentMode: kCMAttachmentMode_ShouldPropagate)
+    }
+
+    // Codecs the OS decodes: packets pass straight through.
+    @AudioFeed private func enqueueCompressed(packet: MKVPacket, track: MKVTrack, format: CMAudioFormatDescription,
+                                              startTrimNs: Int64) async -> Bool {
+        // One MKV block can hold several Dolby syncframes; CoreAudio wants
+        // one per sample. Other codecs are one frame per block already.
+        let pieces: [Data]
+        if track.codecID == "A_AC3" || track.codecID == "A_EAC3" {
+            pieces = splitDolbySyncframes(codecID: track.codecID, data: packet.data)
+        } else {
+            pieces = [packet.data]
+        }
+        let pieceDurNs = packet.durationNs.map { $0 / Int64(pieces.count) }
+        for (i, piece) in pieces.enumerated() {
+            let ptsNs = packet.ptsNs + Int64(i) * (pieceDurNs ?? 0)
+            guard let sb = try? makeCompressedSampleBuffer(
+                data: piece, format: format, ptsNs: ptsNs, durationNs: pieceDurNs) else { continue }
+            if i == 0 { attachTrim(sb, key: kCMSampleBufferAttachmentKey_TrimDurationAtStart, ns: startTrimNs) }
+            if i == pieces.count - 1 {
+                attachTrim(sb, key: kCMSampleBufferAttachmentKey_TrimDurationAtEnd, ns: packet.discardPaddingNs)
+            }
+            guard await send(sb, endNs: ptsNs + (pieceDurNs ?? 0)) else { return false }
+        }
+        return true
+    }
+
+    // MARK: Own-decoder path
 
     private func dtsLayoutTag(_ f: DTSDecodedFrame) -> AudioChannelLayoutTag? {
         switch (f.channelCount, f.amode, f.hasLFE) {
@@ -497,37 +585,50 @@ final class AudioPipeline {
         }
     }
 
-    private func makeDTSFormat(frame f: DTSDecodedFrame) throws -> CMAudioFormatDescription {
+    // Interleaved 32-bit PCM (Float32 from DTS, Int32 from TrueHD). The layout
+    // is a tag, or per-channel labels when the tag is UseChannelDescriptions.
+    private func makePCMFormat(sampleRate: Int, channels: Int, isFloat: Bool,
+                               layoutTag: AudioChannelLayoutTag?,
+                               labels: [AudioChannelLabel]) throws -> CMAudioFormatDescription {
         var asbd = AudioStreamBasicDescription()
-        asbd.mSampleRate = Double(f.sampleRate)
+        asbd.mSampleRate = Double(sampleRate)
         asbd.mFormatID = kAudioFormatLinearPCM
-        asbd.mFormatFlags = kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked
-        asbd.mChannelsPerFrame = UInt32(f.channelCount)
+        asbd.mFormatFlags = (isFloat ? kAudioFormatFlagIsFloat : kAudioFormatFlagIsSignedInteger)
+            | kAudioFormatFlagIsPacked
+        asbd.mChannelsPerFrame = UInt32(channels)
         asbd.mBitsPerChannel = 32
-        asbd.mBytesPerFrame = UInt32(4 * f.channelCount)
+        asbd.mBytesPerFrame = UInt32(4 * channels)
         asbd.mFramesPerPacket = 1
         asbd.mBytesPerPacket = asbd.mBytesPerFrame
-        var layout = AudioChannelLayout()
-        if let tag = dtsLayoutTag(f) { layout.mChannelLayoutTag = tag }
-        let hasLayout = layout.mChannelLayoutTag != 0
+        // AudioChannelLayout ends in a variable-length array of descriptions.
+        let descriptions = MemoryLayout<AudioChannelLayout>.offset(of: \.mChannelDescriptions)!
+        let stride = MemoryLayout<AudioChannelDescription>.stride
+        var layout = Data(count: max(MemoryLayout<AudioChannelLayout>.size, descriptions + labels.count * stride))
+        layout.withUnsafeMutableBytes { raw in
+            raw.storeBytes(of: layoutTag ?? 0, as: AudioChannelLayoutTag.self)
+            raw.storeBytes(of: UInt32(labels.count), toByteOffset: descriptions - 4, as: UInt32.self)
+            for (i, label) in labels.enumerated() {
+                raw.storeBytes(of: label, toByteOffset: descriptions + i * stride, as: AudioChannelLabel.self)
+            }
+        }
         var desc: CMAudioFormatDescription?
-        let status = withUnsafePointer(to: layout) { lp in
+        let status = layout.withUnsafeBytes { raw in
             CMAudioFormatDescriptionCreate(
                 allocator: kCFAllocatorDefault, asbd: &asbd,
-                layoutSize: hasLayout ? MemoryLayout<AudioChannelLayout>.size : 0,
-                layout: hasLayout ? lp : nil,
+                layoutSize: layoutTag == nil ? 0 : raw.count,
+                layout: layoutTag == nil ? nil : raw.baseAddress!.assumingMemoryBound(to: AudioChannelLayout.self),
                 magicCookieSize: 0, magicCookie: nil,
                 extensions: nil, formatDescriptionOut: &desc)
         }
         guard status == noErr, let desc else {
-            throw MKVError.io("DTS PCM format description failed (\(status))")
+            throw MKVError.io("PCM format description failed (\(status))")
         }
         return desc
     }
 
-    private func makePCMSampleBuffer(pcm: [Float], format: CMAudioFormatDescription,
-                                     frameCount: Int, pts: CMTime) throws -> CMSampleBuffer {
-        let byteCount = pcm.count * MemoryLayout<Float>.size
+    private func makePCMSampleBuffer<Sample>(pcm: [Sample], format: CMAudioFormatDescription,
+                                             frameCount: Int, pts: CMTime) throws -> CMSampleBuffer {
+        let byteCount = pcm.count * MemoryLayout<Sample>.size
         var blockBuffer: CMBlockBuffer?
         var status = CMBlockBufferCreateWithMemoryBlock(
             allocator: kCFAllocatorDefault, memoryBlock: nil, blockLength: byteCount,
@@ -552,65 +653,48 @@ final class AudioPipeline {
         return sb
     }
 
-    private func enqueueDTS(packet: MKVPacket, isFirst: Bool, startTrimNs: Int64) {
-        guard let decoder = dtsDecoder else { return }
-        let frames = decoder.decode(packet: packet.data)
-        var offsetNs: Int64 = 0
-        for (i, f) in frames.enumerated() {
-            let key = UInt64(f.sampleRate) << 8 | UInt64(f.channelCount)
-            if key != dtsFormatKey {
-                guard let fmt = try? makeDTSFormat(frame: f) else { continue }
-                lock.lock()
-                format = fmt
-                dtsFormatKey = key
-                lock.unlock()
+    @AudioFeed private func enqueueDecoded(packet: MKVPacket, startTrimNs: Int64) async -> Bool {
+        if let dtsDecoder {
+            var offsetNs: Int64 = 0
+            for (i, f) in dtsDecoder.decode(packet: packet.data).enumerated() {
+                guard await enqueuePCM(f.pcm, sampleRate: f.sampleRate, channels: f.channelCount,
+                                       layoutTag: dtsLayoutTag(f), labels: [], packet: packet,
+                                       offsetNs: offsetNs, startTrimNs: i == 0 ? startTrimNs : 0) else { return false }
+                offsetNs += Int64(f.samplesPerChannel) * 1_000_000_000 / Int64(f.sampleRate)
             }
-            lock.lock()
-            let fmt = format
-            lock.unlock()
-            guard let fmt else { continue }
-            let pts = dtsTimeline.timestamp(
-                packetPTS: CMTime(value: packet.ptsNs + offsetNs, timescale: 1_000_000_000),
-                sampleRate: f.sampleRate, sampleCount: f.samplesPerChannel,
-                resolutionNs: packet.timestampResolutionNs)
-            let durNs = Int64(f.samplesPerChannel) * 1_000_000_000 / Int64(f.sampleRate)
-            offsetNs += durNs
-            guard let sb = try? makePCMSampleBuffer(pcm: f.pcm, format: fmt,
-                                                    frameCount: f.samplesPerChannel,
-                                                    pts: pts) else { continue }
-            if isFirst, i == 0, startTrimNs > 0 {
-                let trim = CMTime(value: startTrimNs, timescale: 1_000_000_000)
-                CMSetAttachment(sb, key: kCMSampleBufferAttachmentKey_TrimDurationAtStart,
-                                value: CMTimeCopyAsDictionary(trim, allocator: kCFAllocatorDefault),
-                                attachmentMode: kCMAttachmentMode_ShouldPropagate)
-            }
-            renderer.enqueue(sb)
-            lock.lock()
-            let end = CMTimeAdd(pts, CMTime(value: Int64(f.samplesPerChannel),
-                                          timescale: CMTimeScale(f.sampleRate)))
-            lastEnqueuedEndNsValue = max(lastEnqueuedEndNsValue,
-                                        end.convertScale(1_000_000_000, method: .default).value)
-            lock.unlock()
+        } else if let trueHDDecoder {
+            let pcm = trueHDDecoder.decode(packet: packet.data)
+            return await enqueuePCM(pcm, sampleRate: trueHDDecoder.sampleRate,
+                                    channels: trueHDDecoder.channelLabels.count,
+                                    layoutTag: kAudioChannelLayoutTag_UseChannelDescriptions,
+                                    labels: trueHDDecoder.channelLabels, packet: packet,
+                                    offsetNs: 0, startTrimNs: startTrimNs)
         }
+        return true
     }
 
-    // Watchdog: while data is waiting and the renderer isn't accepting, poll.
-    // requestMediaDataWhenReady alone proved unreliable when the audio device
-    // is slow to start — if its callback goes quiet and the demux thread is
-    // blocked on a full FIFO (no push-kicks), feeding would deadlock.
-    private func scheduleRepumpIfNeeded() {
-        lock.lock()
-        let pending = !closed && !fifo.isEmpty && track != nil
-        let shouldSchedule = pending && !repumpScheduled
-        if shouldSchedule { repumpScheduled = true }
-        lock.unlock()
-        guard shouldSchedule else { return }
-        pumpQueue.asyncAfter(deadline: .now() + 0.2) { [weak self] in
-            guard let self else { return }
-            self.lock.lock()
-            self.repumpScheduled = false
-            self.lock.unlock()
-            self.pump()
+    @AudioFeed private func enqueuePCM<Sample>(_ pcm: [Sample], sampleRate: Int, channels: Int,
+                                               layoutTag: AudioChannelLayoutTag?, labels: [AudioChannelLabel],
+                                               packet: MKVPacket, offsetNs: Int64, startTrimNs: Int64) async -> Bool {
+        guard !pcm.isEmpty, channels > 0, sampleRate > 0 else { return true }
+        let isFloat = Sample.self == Float.self
+        let key = [UInt32(sampleRate), UInt32(channels), isFloat ? 1 : 0, layoutTag ?? 0] + labels
+        if key != pcmFormatKey {
+            guard let fmt = try? makePCMFormat(sampleRate: sampleRate, channels: channels, isFloat: isFloat,
+                                               layoutTag: layoutTag, labels: labels) else { return true }
+            format = fmt
+            pcmFormatKey = key
         }
+        guard let format else { return true }
+        let frameCount = pcm.count / channels
+        let pts = pcmTimeline.timestamp(
+            packetPTS: CMTime(value: packet.ptsNs + offsetNs, timescale: 1_000_000_000),
+            sampleRate: sampleRate, sampleCount: frameCount,
+            resolutionNs: packet.timestampResolutionNs)
+        guard let sb = try? makePCMSampleBuffer(pcm: pcm, format: format,
+                                                frameCount: frameCount, pts: pts) else { return true }
+        attachTrim(sb, key: kCMSampleBufferAttachmentKey_TrimDurationAtStart, ns: startTrimNs)
+        let end = CMTimeAdd(pts, CMTime(value: Int64(frameCount), timescale: CMTimeScale(sampleRate)))
+        return await send(sb, endNs: end.convertScale(1_000_000_000, method: .default).value)
     }
 }

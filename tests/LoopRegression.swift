@@ -35,7 +35,9 @@ struct LoopRegression {
             let host = CACurrentMediaTime()
             if let frame = engine.pullFrame(atMediaTimeNs: engine.mediaTimeNs(forHostSeconds: host)) {
                 check(frame.ptsNs > lastPTS, "native loop timestamps went backwards")
-                if lastHost > 0 { maxGap = max(maxGap, host - lastHost) }
+                // The first frame is shown before the clock starts; the hold
+                // until the second is audio start-up, not a loop stall.
+                if frames > 1 { maxGap = max(maxGap, host - lastHost) }
                 lastHost = host
                 lastPTS = frame.ptsNs
                 frames += 1
@@ -87,7 +89,7 @@ struct LoopRegression {
                 if let output = item.outputs.compactMap({ $0 as? AVPlayerItemVideoOutput }).first {
                     let host = CACurrentMediaTime()
                     let t = output.itemTime(forHostTime: host)
-                    if output.hasNewPixelBuffer(forItemTime: t), output.copyPixelBuffer(forItemTime: t, itemTimeForDisplay: nil) != nil {
+                    if output.hasNewPixelBuffer(forItemTime: t), output.pixelBufferAndDisplayTime(forItemTime: t).pixelBuffer != nil {
                         if lastFrameHost > 0 { maxGap = max(maxGap, host - lastFrameHost) }
                         lastFrameHost = host
                         frames += 1

@@ -3,7 +3,7 @@ set -euo pipefail
 cd "$(dirname "$0")"
 
 # Version stamped into Info.plist; CI can override it for release builds.
-VERSION="${VERSION:-0.3.4}"
+VERSION="${VERSION:-0.5.0}"
 
 # Clean build
 rm -rf MetalFrame.app
@@ -22,6 +22,7 @@ swiftc metalframe.swift \
     AudioPipeline.swift \
     PlaybackEngine.swift \
     DTSDecoder.swift \
+    TrueHDDecoder.swift \
     dts_tables.swift \
     -O \
     -o MetalFrame.app/Contents/MacOS/MetalFrame \
@@ -49,7 +50,7 @@ cat << EOF > MetalFrame.app/Contents/Info.plist
     <key>CFBundleDevelopmentRegion</key>
     <string>en</string>
     <key>LSMinimumSystemVersion</key>
-    <string>26.0</string>
+    <string>27.0</string>
     <key>CFBundleDocumentTypes</key>
     <array>
         <dict>

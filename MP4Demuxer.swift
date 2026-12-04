@@ -28,10 +28,13 @@ final class MP4Demuxer: MediaDemuxer {
         var track: MKVTrack
         let avTrack: AVAssetTrack
         let isTimedText: Bool          // tx3g/QT-text sample → plain-text cue
-        var output: AVAssetReaderTrackOutput?
+        var provider: SampleProvider?
         var pending: [(key: Int64, packet: MKVPacket)] = []
         var finished = true
     }
+
+    private typealias Sample = CMReadySampleBuffer<CMSampleBuffer.DynamicContent>
+    private typealias SampleProvider = AVAssetReaderOutput.Provider<Sample>
 
     private let asset: AVAsset
     private var streams: [Stream] = []
@@ -212,7 +215,7 @@ final class MP4Demuxer: MediaDemuxer {
         reader?.cancelReading()
         reader = nil
         for i in streams.indices {
-            streams[i].output = nil
+            streams[i].provider = nil
             streams[i].pending.removeAll()
             streams[i].finished = true
         }
@@ -225,7 +228,6 @@ final class MP4Demuxer: MediaDemuxer {
             }
             for i in streams.indices {
                 let output = AVAssetReaderTrackOutput(track: streams[i].avTrack, outputSettings: nil)
-                output.alwaysCopiesSampleData = false   // we copy into packet Data ourselves
                 guard newReader.canAdd(output) else {
                     // One odd side track must not take the whole file down:
                     // leave it finished (silent/absent) and keep going. Only
@@ -237,33 +239,44 @@ final class MP4Demuxer: MediaDemuxer {
                           streams[i].track.number)
                     continue
                 }
-                newReader.add(output)
-                streams[i].output = output
+                streams[i].provider = newReader.outputProvider(for: output)
                 streams[i].finished = false
             }
-            guard newReader.startReading() else {
-                throw MKVError.io("AVAssetReader start failed: \(newReader.error?.localizedDescription ?? "unknown")")
-            }
+            try newReader.start()
             reader = newReader
         } catch {
             NSLog("MetalFrame MP4Demuxer: %@", "\(error)")
             reader = nil
             for i in streams.indices {
-                streams[i].output = nil
+                streams[i].provider = nil
                 streams[i].finished = true
             }
         }
     }
 
+    // The provider is async; the demux thread that calls us is not. Park it
+    // until the sample (normally already read ahead) is handed over.
+    private func nextSample(_ provider: SampleProvider) -> Sample? {
+        final class Box: @unchecked Sendable { var sample: Sample? }
+        let box = Box()
+        let done = DispatchSemaphore(value: 0)
+        Task {
+            box.sample = try? await provider.next()
+            done.signal()
+        }
+        done.wait()
+        return box.sample
+    }
+
     private func refill(streamIndex i: Int) {
-        guard !streams[i].finished, let output = streams[i].output else { return }
+        guard !streams[i].finished, let provider = streams[i].provider else { return }
         // Loop past zero-length seek markers and empty text cues.
         while streams[i].pending.isEmpty {
-            guard let sb = output.copyNextSampleBuffer() else {
+            guard let sample = nextSample(provider) else {
                 streams[i].finished = true
                 return
             }
-            streams[i].pending = packets(from: sb, streamIndex: i)
+            streams[i].pending = sample.withUnsafeSampleBuffer { packets(from: $0, streamIndex: i) }
         }
     }
 

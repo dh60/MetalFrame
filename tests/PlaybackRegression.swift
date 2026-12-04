@@ -66,7 +66,7 @@ enum PlaybackRegression {
 
     static func checkTimeline() {
         for rate in [48_000, 44_100] {
-            var timeline = DTSPCMTimeline()
+            var timeline = PCMTimeline()
             var previousEnd = CMTime.invalid
             let count = rate * 3_600 / 512
             for i in 0..<count {
@@ -87,7 +87,7 @@ enum PlaybackRegression {
             let reset = timeline.timestamp(packetPTS: .zero, sampleRate: rate, sampleCount: 512, resolutionNs: 1_000_000)
             check(CMTimeCompare(reset, .zero) == 0, "seek reused old sample clock")
         }
-        var timeline = DTSPCMTimeline()
+        var timeline = PCMTimeline()
         _ = timeline.timestamp(packetPTS: .zero, sampleRate: 48_000, sampleCount: 512, resolutionNs: 1)
         let changed = timeline.timestamp(packetPTS: CMTime(value: 1, timescale: 1), sampleRate: 44_100,
                                          sampleCount: 512, resolutionNs: 1)
@@ -106,7 +106,7 @@ enum PlaybackRegression {
             let landing = demux.seek(toNs: target)
             var keyPTS: Int64?
             let decoder = DTSDecoder()
-            var timeline = DTSPCMTimeline()
+            var timeline = PCMTimeline()
             var end = CMTime.invalid
             var frameCount = 0, jitter = 0
             var containerEnd: Int64?

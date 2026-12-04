@@ -19,6 +19,12 @@ extension Notification.Name {
 struct MetalFrame: App {
     @State private var renderer = Renderer()
 
+    init() {
+        // The first audio renderer in a process costs ~35 ms of framework
+        // loading: pay it during launch, not when the first file opens.
+        Task.detached(priority: .userInitiated) { _ = AudioPipeline() }
+    }
+
     var body: some Scene {
         @Bindable var playlist = renderer.playlist
         Window("MetalFrame", id: "main") {
@@ -1461,7 +1467,7 @@ class Renderer: NSObject, MTKViewDelegate, AVPlayerItemLegibleOutputPushDelegate
 
         if let endObservation { NotificationCenter.default.removeObserver(endObservation) }
         endObservation = NotificationCenter.default.addObserver(
-            forName: .AVPlayerItemDidPlayToEndTime, object: nil, queue: .main
+            forName: AVPlayerItem.didPlayToEndTimeNotification, object: nil, queue: .main
         ) { [weak self] notification in
             guard let self else { return }
             MainActor.assumeIsolated {
@@ -1600,15 +1606,12 @@ class Renderer: NSObject, MTKViewDelegate, AVPlayerItemLegibleOutputPushDelegate
     private func makePlayerItem(asset: AVAsset) -> AVPlayerItem {
         let item = AVPlayerItem(asset: asset)
         // Keep YUV/HDR buffers available for Metal on every queued copy.
-        let attributes: [String: Any] = [
-            kCVPixelBufferPixelFormatTypeKey as String: [
-                Int(kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange),
-                Int(kCVPixelFormatType_420YpCbCr10BiPlanarFullRange),
-                Int(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange),
-                Int(kCVPixelFormatType_420YpCbCr8BiPlanarFullRange)
-            ],
-            kCVPixelBufferMetalCompatibilityKey as String: true
-        ]
+        let attributes = CVPixelBufferAttributes(
+            pixelFormatTypes: [kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange,
+                               kCVPixelFormatType_420YpCbCr10BiPlanarFullRange,
+                               kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+                               kCVPixelFormatType_420YpCbCr8BiPlanarFullRange].map { CVPixelFormatType(rawValue: $0) },
+            compatibility: .metalTexture)
         item.add(AVPlayerItemVideoOutput(pixelBufferAttributes: attributes))
         let subtitles = AVPlayerItemLegibleOutput()
         subtitles.setDelegate(self, queue: .main)
@@ -2168,9 +2171,10 @@ class Renderer: NSObject, MTKViewDelegate, AVPlayerItemLegibleOutputPushDelegate
         // refresh interval ahead selects the frame NEAREST that vsync rather
         // than newest-at-or-before, centering the cadence error at ±half a
         // refresh (matters when the link runs at panel-native rate for
-        // fractional-fps content). While a seek is in flight, freeze on the
-        // last texture instead of pulling — otherwise forward seeks visibly
-        // fast-forward through buffered frames.
+        // fractional-fps content). While an AVPlayer seek is in flight, freeze
+        // on the last texture instead of pulling — otherwise forward seeks
+        // visibly fast-forward through buffered frames. The engine holds its
+        // own frames back, and hands over the target frame once decoded.
         let hostTime = nextOutputHostTime > 0 ? nextOutputHostTime : CACurrentMediaTime()
         let pullHostTime = hostTime + nextOutputPeriod / 2
         var pulledBuffer: CVPixelBuffer?
@@ -2180,7 +2184,7 @@ class Renderer: NSObject, MTKViewDelegate, AVPlayerItemLegibleOutputPushDelegate
             let mediaNs = engine.mediaTimeNs(forHostSeconds: pullHostTime)
             let now = engine.currentTimeSeconds()
             updatePlaybackTime(now)
-            if !isSeeking, let frame = engine.pullFrame(atMediaTimeNs: mediaNs) {
+            if let frame = engine.pullFrame(atMediaTimeNs: mediaNs) {
                 pulledBuffer = frame.buffer
                 pulledPts = Double(frame.ptsNs) / 1e9
                 if let scene = frame.sceneLight { currentSceneLight = scene }
@@ -2200,12 +2204,12 @@ class Renderer: NSObject, MTKViewDelegate, AVPlayerItemLegibleOutputPushDelegate
                 let time = output.itemTime(forHostTime: pullHostTime)
                 let now = item.currentTime().seconds
                 updatePlaybackTime(now)
-                var displayTime = CMTime.invalid
-                if !isSeeking,
-                   output.hasNewPixelBuffer(forItemTime: time),
-                   let pixelBuffer = output.copyPixelBuffer(forItemTime: time, itemTimeForDisplay: &displayTime) {
-                    pulledBuffer = pixelBuffer
-                    if displayTime.isNumeric { pulledPts = displayTime.seconds }
+                if !isSeeking, output.hasNewPixelBuffer(forItemTime: time) {
+                    let pulled = output.pixelBufferAndDisplayTime(forItemTime: time)
+                    pulledBuffer = pulled.pixelBuffer?.withUnsafeBuffer { $0 }
+                    if pulledBuffer != nil, pulled.itemTimeForDisplay.isNumeric {
+                        pulledPts = pulled.itemTimeForDisplay.seconds
+                    }
                 }
             }
         }

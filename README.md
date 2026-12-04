@@ -1,6 +1,6 @@
 # MetalFrame
 
-A video player for macOS 26+ on Apple Silicon.
+A video player for macOS 27+ on Apple Silicon.
 
 [Download](https://github.com/dh60/MetalFrame/releases/latest) · [Changelog](CHANGELOG.md)
 
@@ -17,8 +17,9 @@ A video player for macOS 26+ on Apple Silicon.
 - Shuffle, repeat, and automatic playback of the next file
 - Open M3U/M3U8 playlists and save playlists as M3U8
 
-Supported audio: AC-3, E-AC-3, AAC, FLAC, Opus, and DTS.
-DTS-HD plays its DTS core; DTS-HD lossless and TrueHD aren't supported yet.
+Supported audio: AC-3, E-AC-3, AAC, FLAC, Opus, DTS, and Dolby TrueHD.
+TrueHD plays lossless, up to 7.1 (TrueHD Atmos plays its 7.1 bed).
+DTS-HD plays its DTS core; DTS-HD lossless isn't supported yet.
 
 ## Controls
 

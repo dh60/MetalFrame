@@ -20,7 +20,7 @@ Path(sys.argv[1]).write_text(Path('metalframe.swift').read_text().replace(
 PY
 swiftc -O "$WORK/renderer.swift" Playlist.swift BlackBars.swift MKVDemuxer.swift MP4Demuxer.swift \
     HDRDynamicMetadata.swift VideoDecodePipeline.swift AudioPipeline.swift \
-    PlaybackEngine.swift DTSDecoder.swift dts_tables.swift tests/LoopRegression.swift \
+    PlaybackEngine.swift DTSDecoder.swift TrueHDDecoder.swift dts_tables.swift tests/LoopRegression.swift \
     -module-cache-path "$WORK/module-cache" -o "$WORK/verify" \
     -framework SwiftUI -framework Metal -framework MetalKit -framework MetalFX \
     -framework AVFoundation -framework CoreVideo -framework VideoToolbox \

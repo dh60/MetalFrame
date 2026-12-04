@@ -4,7 +4,7 @@ set -euo pipefail
 cd "$(dirname "$0")"
 WORK=$(mktemp -d /tmp/metalframe-playback.XXXXXX)
 trap 'rm -rf "$WORK"' EXIT
-swiftc -O MKVDemuxer.swift AudioPipeline.swift DTSDecoder.swift dts_tables.swift \
+swiftc -O MKVDemuxer.swift AudioPipeline.swift DTSDecoder.swift TrueHDDecoder.swift dts_tables.swift \
     VideoDecodePipeline.swift HDRDynamicMetadata.swift tests/PlaybackRegression.swift \
     -module-cache-path "$WORK/module-cache" -o "$WORK/verify" \
     -framework AVFoundation -framework CoreMedia -framework VideoToolbox \
